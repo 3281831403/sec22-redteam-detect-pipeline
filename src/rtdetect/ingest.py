@@ -10,7 +10,11 @@ Contract
     three coded fields.
 
 ``normalize_record(raw, meter=None) -> dict``
-    Copies the fields of one raw row through, stripping surrounding space.
+    Validate one raw row and return its canonical form: text fields are
+    stripped and case-folded to the canonical casing, coded fields must
+    belong to their code set, integers must be real ints (bools refused)
+    inside their ranges.  Anything else raises :class:`Rejected`.  One
+    ``ingest_ops`` unit is charged per field examined.
 
 ``ingest_batch(rows, meter=None) -> {"accepted": [record, ...],
 "rejected": [{"index": int, "reason": str}, ...]}``
@@ -27,6 +31,7 @@ CODES3 = frozenset({"RECON", "ACCESS", "LATERAL", "IMPACT"})
 CODES4 = frozenset({"apt-a", "apt-b", "insider", "unknown"})
 MAX_SCORE = 100
 MAX_SEEN = 4_102_444_800
+MAX_TEXT = 64
 
 
 class Rejected(ValueError):
@@ -39,25 +44,57 @@ def bump(meter, key, n=1):
         meter[key] = meter.get(key, 0) + n
 
 
+def _is_int(value):
+    """True for genuine integers; booleans are not accepted."""
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _text(value, name):
+    """Canonical text: stripped, non-empty and within the length limit."""
+    if not isinstance(value, str):
+        raise Rejected("bad:" + name)
+    value = value.strip()
+    if not value or len(value) > MAX_TEXT:
+        raise Rejected("bad:" + name)
+    return value
+
+
 def normalize_record(raw, meter=None):
-    """Check the shape of one raw row and copy its fields through."""
+    """Check one raw row and return its canonical observation."""
     if not isinstance(raw, dict):
-        bump(meter, "ingest_ops", len(SCHEMA) * 3)
+        bump(meter, "ingest_ops")
         raise Rejected("not-a-mapping")
     out = {}
     for name in SCHEMA:
         bump(meter, "ingest_ops")
         if name not in raw:
             raise Rejected("missing:" + name)
-        bump(meter, "ingest_ops")
         value = raw[name]
-        if isinstance(value, str):
-            value = value.strip()
-        elif not isinstance(value, int):
-            raise Rejected("bad:" + name)
-        bump(meter, "ingest_ops")
-        if isinstance(value, str) and len(value) > 64:
-            raise Rejected("bad:" + name)
+        if name == "aid":
+            value = _text(value, name)
+        elif name == "seen":
+            if not _is_int(value) or not 0 < value <= MAX_SEEN:
+                raise Rejected("bad:" + name)
+        elif name == "host":
+            value = _text(value, name).lower()
+        elif name == "technique":
+            value = _text(value, name).upper()
+            if value not in CODES2:
+                raise Rejected("bad:" + name)
+        elif name == "phase":
+            value = _text(value, name).upper()
+            if value not in CODES3:
+                raise Rejected("bad:" + name)
+        elif name == "actor":
+            value = _text(value, name).lower()
+            if value not in CODES4:
+                raise Rejected("bad:" + name)
+        elif name == "score":
+            if not _is_int(value) or not 0 <= value <= MAX_SCORE:
+                raise Rejected("bad:" + name)
+        elif name == "label":
+            if not _is_int(value) or value not in (0, 1):
+                raise Rejected("bad:" + name)
         out[name] = value
     return out
 
